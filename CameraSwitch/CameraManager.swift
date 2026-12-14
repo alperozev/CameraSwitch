@@ -66,9 +66,9 @@ final class RecordingCoordinator: NSObject, AVCaptureVideoDataOutputSampleBuffer
     private var audioWriterInput: AVAssetWriterInput?
 
     private var isRecording = false
-    private var isSwitchingCamera = false
-    private var lastVideoTimestamp: CMTime = .invalid
-    private var totalTimeOffset: CMTime = .zero
+    private var sessionStartTime: CMTime = .invalid
+    private var lastAppendedVideoPTS: CMTime = .invalid
+    private var lastAppendedAudioPTS: CMTime = .invalid
     private var currentRecordingURL: URL?
 
     var sampleBufferQueue: DispatchQueue { queue }
@@ -109,9 +109,9 @@ final class RecordingCoordinator: NSObject, AVCaptureVideoDataOutputSampleBuffer
                 self.videoWriterInput = vInput
                 self.audioWriterInput = aInput
                 self.currentRecordingURL = tempURL
-                self.lastVideoTimestamp = .invalid
-                self.totalTimeOffset = .zero
-                self.isSwitchingCamera = false
+                self.sessionStartTime = .invalid
+                self.lastAppendedVideoPTS = .invalid
+                self.lastAppendedAudioPTS = .invalid
                 self.isRecording = true
             } catch {
                 print("Video kaydedici başlatılamadı: \(error.localizedDescription)")
@@ -120,9 +120,7 @@ final class RecordingCoordinator: NSObject, AVCaptureVideoDataOutputSampleBuffer
     }
 
     func setCameraSwitching(_ switching: Bool) {
-        queue.async { [weak self] in
-            self?.isSwitchingCamera = switching
-        }
+        // Donanım ana saati (masterClock) korunduğu için ek zaman kaydırması gerekmez
     }
 
     func stopRecording(completion: @escaping @MainActor () -> Void) {
@@ -171,79 +169,44 @@ final class RecordingCoordinator: NSObject, AVCaptureVideoDataOutputSampleBuffer
               CMSampleBufferDataIsReady(sampleBuffer) else { return }
 
         let isVideo = (output is AVCaptureVideoDataOutput)
-        let originalPTS = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
-
-        if isSwitchingCamera {
-            guard isVideo else { return }
-
-            if lastVideoTimestamp.isValid {
-                let rawDuration = CMSampleBufferGetDuration(sampleBuffer)
-                let frameDuration = (rawDuration.isValid && rawDuration > .zero)
-                    ? rawDuration
-                    : CMTime(value: 1, timescale: 60)
-                let gap = CMTimeSubtract(CMTimeSubtract(originalPTS, lastVideoTimestamp), frameDuration)
-                if gap > .zero {
-                    totalTimeOffset = CMTimeAdd(totalTimeOffset, gap)
-                }
-            }
-            isSwitchingCamera = false
-        }
-
-        let adjustedPTS = CMTimeSubtract(originalPTS, totalTimeOffset)
+        let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
+        guard pts.isValid else { return }
 
         if writer.status == .unknown {
             guard isVideo else { return }
             writer.startWriting()
-            writer.startSession(atSourceTime: adjustedPTS)
+            writer.startSession(atSourceTime: pts)
+            sessionStartTime = pts
         }
 
         guard writer.status == .writing,
-              let adjustedBuffer = adjustTimestamp(of: sampleBuffer, to: adjustedPTS) else {
+              sessionStartTime.isValid,
+              CMTimeCompare(pts, sessionStartTime) >= 0 else {
             return
         }
 
         if isVideo {
+            if lastAppendedVideoPTS.isValid && CMTimeCompare(pts, lastAppendedVideoPTS) <= 0 {
+                return
+            }
             if let vInput = videoWriterInput, vInput.isReadyForMoreMediaData {
-                vInput.append(adjustedBuffer)
-                lastVideoTimestamp = originalPTS
+                if vInput.append(sampleBuffer) {
+                    lastAppendedVideoPTS = pts
+                }
             }
         } else {
-            guard lastVideoTimestamp.isValid else { return }
+            guard lastAppendedVideoPTS.isValid else { return }
+            if lastAppendedAudioPTS.isValid && CMTimeCompare(pts, lastAppendedAudioPTS) <= 0 {
+                return
+            }
             if let aInput = audioWriterInput, aInput.isReadyForMoreMediaData {
-                aInput.append(adjustedBuffer)
+                if aInput.append(sampleBuffer) {
+                    lastAppendedAudioPTS = pts
+                }
             }
         }
-    }
-
-    private func adjustTimestamp(of sampleBuffer: CMSampleBuffer, to newPTS: CMTime) -> CMSampleBuffer? {
-        var count: CMItemCount = 0
-        CMSampleBufferGetSampleTimingInfoArray(sampleBuffer, entryCount: 0, arrayToFill: nil, entriesNeededOut: &count)
-
-        var timingInfo = [CMSampleTimingInfo](
-            repeating: CMSampleTimingInfo(duration: .invalid, presentationTimeStamp: .invalid, decodeTimeStamp: .invalid),
-            count: count
-        )
-        CMSampleBufferGetSampleTimingInfoArray(sampleBuffer, entryCount: count, arrayToFill: &timingInfo, entriesNeededOut: &count)
-
-        for i in 0..<count {
-            timingInfo[i].presentationTimeStamp = newPTS
-            if timingInfo[i].decodeTimeStamp.isValid {
-                timingInfo[i].decodeTimeStamp = newPTS
-            }
-        }
-
-        var adjustedBuffer: CMSampleBuffer?
-        CMSampleBufferCreateCopyWithNewTiming(
-            allocator: kCFAllocatorDefault,
-            sampleBuffer: sampleBuffer,
-            sampleTimingEntryCount: count,
-            sampleTimingArray: &timingInfo,
-            sampleBufferOut: &adjustedBuffer
-        )
-        return adjustedBuffer
     }
 }
-
 // MARK: - Ana Kamera Yöneticisi
 
 @MainActor
@@ -386,16 +349,17 @@ final class CameraManager: NSObject, ObservableObject {
                     self.session.addOutput(self.audioDataOutput)
                 }
             }
-
-            // Önce en yakın oturum profilini seç, ardından kesin formatı kilitle
-            if desiredResolution == .uhd4K,
-               self.supportsResolution(.uhd4K, on: device),
-               self.session.canSetSessionPreset(.hd4K3840x2160) {
-                self.session.sessionPreset = .hd4K3840x2160
-            } else if self.session.canSetSessionPreset(.hd1920x1080) {
-                self.session.sessionPreset = .hd1920x1080
-            } else {
-                self.session.sessionPreset = .high
+            // Önce en yakın oturum profilini seç (kayıt sırasında ses hattını kesmemek için preset'i sabit tut)
+            if !recordingActive {
+                if desiredResolution == .uhd4K,
+                   self.supportsResolution(.uhd4K, on: device),
+                   self.session.canSetSessionPreset(.hd4K3840x2160) {
+                    self.session.sessionPreset = .hd4K3840x2160
+                } else if self.session.canSetSessionPreset(.hd1920x1080) {
+                    self.session.sessionPreset = .hd1920x1080
+                } else {
+                    self.session.sessionPreset = .high
+                }
             }
 
             self.applyHardwareMirroring(position: position, mirrorEnabled: mirrorEnabled)
@@ -531,11 +495,8 @@ final class CameraManager: NSObject, ObservableObject {
 
         return chosenSpec
     }
-
     private func bestDevice(for position: AVCaptureDevice.Position) -> AVCaptureDevice? {
-        if let device = AVCaptureDevice.default(.builtInTripleCamera, for: .video, position: position)
-            ?? AVCaptureDevice.default(.builtInDualWideCamera, for: .video, position: position)
-            ?? AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: position) {
+        if let device = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: position) {
             return device
         }
         return AVCaptureDevice.DiscoverySession(
