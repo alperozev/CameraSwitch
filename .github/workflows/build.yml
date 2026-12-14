@@ -1,43 +1,24 @@
-name: CameraSwitch iOS Build
-
+name: Build iOS App
 on:
+  workflow_dispatch:
   push:
     branches: [ main ]
-  workflow_dispatch:
-
 jobs:
   build:
     runs-on: macos-latest
     steps:
-      - name: Kodlari Indir
-        uses: actions/checkout@v4
-
-      - name: XcodeGen Kur ve Proje Olustur
+      - uses: actions/checkout@v4
+      - name: XcodeGen Kur ve Projeyi Olustur
         run: |
-          brew list xcodegen || brew install xcodegen
+          brew install xcodegen
           xcodegen generate
-
       - name: Uygulamayi Derle
         run: |
-          xcodebuild \
-            -project CameraSwitch.xcodeproj \
-            -scheme CameraSwitch \
-            -configuration Release \
-            -sdk iphoneos \
-            -derivedDataPath build \
-            CODE_SIGN_IDENTITY="" \
-            CODE_SIGNING_REQUIRED=NO \
-            CODE_SIGNING_ALLOWED=NO \
-            clean build
-
-      - name: Ciktiyi Paketle
-        run: |
-          mkdir -p output
+          xcodebuild -project CameraSwitch.xcodeproj -scheme CameraSwitch -configuration Release -sdk iphoneos -derivedDataPath build CODE_SIGN_IDENTITY="" CODE_SIGNING_REQUIRED=NO CODE_SIGNING_ALLOWED=NO
           cd build/Build/Products/Release-iphoneos
-          zip -r "$GITHUB_WORKSPACE/output/CameraSwitch.app.zip" CameraSwitch.app
-
-      - name: CameraSwitch.app.zip Yukle
+          zip -r ../../../../CameraSwitch.app.zip CameraSwitch.app
+      - name: Artifacts Yukle
         uses: actions/upload-artifact@v4
         with:
-          name: CameraSwitch-app
-          path: output/CameraSwitch.app.zip
+          name: CameraSwitch.app
+          path: CameraSwitch.app.zip
