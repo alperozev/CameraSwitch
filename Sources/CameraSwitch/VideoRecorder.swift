@@ -204,6 +204,24 @@ func stopRecording(completion: (() -> Void)? = nil) {
 }
 
 
+// MARK: - Synchronized Sample Processing
+
+func processSynchronizedVideoSample(_ sampleBuffer: CMSampleBuffer) {
+    guard CMSampleBufferDataIsReady(sampleBuffer) else {
+        return
+    }
+
+    appendVideoSample(sampleBuffer)
+}
+
+func processSynchronizedAudioSample(_ sampleBuffer: CMSampleBuffer) {
+    guard CMSampleBufferDataIsReady(sampleBuffer) else {
+        return
+    }
+
+    appendAudioSample(sampleBuffer)
+}
+
     // MARK: - Capture Output Delegate
 
     func captureOutput(
