@@ -1,6 +1,7 @@
 workflows:
   ios-cameraswitch-build:
     name: CameraSwitch iOS Build
+    instance_type: mac_mini_m2
     max_build_duration: 30
     environment:
       xcode: latest
@@ -16,7 +17,7 @@ workflows:
             -scheme CameraSwitch \
             -configuration Release \
             -sdk iphoneos \
-            -derivedDataPath build \
+            -derivedDataPath "$CM_BUILD_DIR/build" \
             CODE_SIGN_IDENTITY="" \
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGNING_ALLOWED=NO \
@@ -24,7 +25,7 @@ workflows:
       - name: Çıktıyı Paketle
         script: |
           mkdir -p "$CM_BUILD_DIR/output"
-          cd build/Build/Products/Release-iphoneos
+          cd "$CM_BUILD_DIR/build/Build/Products/Release-iphoneos"
           zip -r "$CM_BUILD_DIR/output/CameraSwitch.app.zip" CameraSwitch.app
     artifacts:
       - output/CameraSwitch.app.zip
