@@ -13,6 +13,7 @@ struct CameraPreviewView: UIViewRepresentable {
         let view = VideoPreviewUIView()
         view.previewLayer.session = session
         view.previewLayer.videoGravity = .resizeAspectFill
+        applyPreviewConnectionSettings(to: view.previewLayer)
 
         let tapGesture = UITapGestureRecognizer(
             target: context.coordinator,
@@ -24,7 +25,19 @@ struct CameraPreviewView: UIViewRepresentable {
 
     func updateUIView(_ uiView: VideoPreviewUIView, context: Context) {
         uiView.previewLayer.session = session
-        if let connection = uiView.previewLayer.connection, connection.isVideoMirroringSupported {
+        applyPreviewConnectionSettings(to: uiView.previewLayer)
+    }
+
+    private func applyPreviewConnectionSettings(to previewLayer: AVCaptureVideoPreviewLayer) {
+        guard let connection = previewLayer.connection else { return }
+
+        // Görüntünün yan veya baş aşağı dönmesini engelle (90 derece = tam dik konum)
+        if connection.isVideoRotationAngleSupported(90) {
+            connection.videoRotationAngle = 90
+        }
+
+        // Ön kamera ayna efektini uygula
+        if connection.isVideoMirroringSupported {
             connection.automaticallyAdjustsVideoMirrored = false
             connection.isVideoMirrored = (position == .front) && isFrontMirrorEnabled
         }

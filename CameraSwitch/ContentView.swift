@@ -41,6 +41,18 @@ struct ContentView: View {
 
                 VStack(spacing: 14) {
                     topControlsBar
+
+                    if let status = camera.statusMessage {
+                        Text(status)
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundColor(.white)
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 8)
+                            .background(Color.black.opacity(0.75))
+                            .clipShape(Capsule())
+                            .transition(.opacity)
+                    }
+
                     Spacer()
 
                     if camera.isManualFocusEnabled {
@@ -82,7 +94,7 @@ struct ContentView: View {
 
             Spacer()
 
-            // Süre Sayacı (Sadece Fotoğraf modunda)
+            // Fotoğraf Modunda Süre Sayacı / Video Modunda Çözünürlük & FPS Seçici
             if camera.captureMode == .photo {
                 HStack(spacing: 4) {
                     Image(systemName: "timer")
@@ -102,6 +114,41 @@ struct ContentView: View {
                                 .clipShape(Capsule())
                         }
                     }
+                }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 5)
+                .background(Color.black.opacity(0.45))
+                .clipShape(Capsule())
+            } else {
+                HStack(spacing: 6) {
+                    Button {
+                        camera.toggleResolution()
+                    } label: {
+                        Text(camera.selectedResolution.rawValue)
+                            .font(.system(size: 12, weight: .bold, design: .monospaced))
+                            .foregroundColor(camera.isRecordingVideo ? .white.opacity(0.6) : .yellow)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 4)
+                            .background(Color.white.opacity(0.12))
+                            .clipShape(Capsule())
+                    }
+                    .disabled(camera.isRecordingVideo)
+
+                    Text("·")
+                        .foregroundColor(.white.opacity(0.5))
+
+                    Button {
+                        camera.toggleFrameRate()
+                    } label: {
+                        Text("\(camera.selectedFrameRate.label) FPS")
+                            .font(.system(size: 12, weight: .bold, design: .monospaced))
+                            .foregroundColor(camera.isRecordingVideo ? .white.opacity(0.6) : .yellow)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 4)
+                            .background(Color.white.opacity(0.12))
+                            .clipShape(Capsule())
+                    }
+                    .disabled(camera.isRecordingVideo)
                 }
                 .padding(.horizontal, 8)
                 .padding(.vertical, 5)

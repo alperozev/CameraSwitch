@@ -26,6 +26,36 @@ enum CaptureMode: String, CaseIterable, Identifiable {
     var id: String { rawValue }
 }
 
+enum VideoResolution: String, CaseIterable, Identifiable {
+    case hd = "HD"
+    case uhd4K = "4K"
+
+    var id: String { rawValue }
+
+    var sensorDimensions: (width: Int32, height: Int32) {
+        switch self {
+        case .hd: return (1920, 1080)
+        case .uhd4K: return (3840, 2160)
+        }
+    }
+
+    var portraitOutputSize: (width: Int, height: Int) {
+        switch self {
+        case .hd: return (1080, 1920)
+        case .uhd4K: return (2160, 3840)
+        }
+    }
+}
+
+enum VideoFrameRate: Int, CaseIterable, Identifiable {
+    case fps30 = 30
+    case fps60 = 60
+
+    var id: Int { rawValue }
+
+    var label: String { "\(rawValue)" }
+}
+
 // MARK: - Ses-Görüntü Senkronizasyonlu Video Kayıt Yöneticisi
 
 final class RecordingCoordinator: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, AVCaptureAudioDataOutputSampleBufferDelegate {
@@ -43,10 +73,12 @@ final class RecordingCoordinator: NSObject, AVCaptureVideoDataOutputSampleBuffer
 
     var sampleBufferQueue: DispatchQueue { queue }
 
-    func startRecording() {
+    func startRecording(resolution: VideoResolution) {
         let tempURL = FileManager.default.temporaryDirectory
             .appendingPathComponent(UUID().uuidString)
             .appendingPathExtension("mov")
+
+        let size = resolution.portraitOutputSize
 
         queue.async { [weak self] in
             guard let self else { return }
@@ -54,9 +86,9 @@ final class RecordingCoordinator: NSObject, AVCaptureVideoDataOutputSampleBuffer
                 let writer = try AVAssetWriter(outputURL: tempURL, fileType: .mov)
 
                 let videoSettings: [String: Any] = [
-                    AVVideoCodecKey: AVVideoCodecType.h264,
-                    AVVideoWidthKey: 1080,
-                    AVVideoHeightKey: 1920
+                    AVVideoCodecKey: AVVideoCodecType.hevc,
+                    AVVideoWidthKey: size.width,
+                    AVVideoHeightKey: size.height
                 ]
                 let vInput = AVAssetWriterInput(mediaType: .video, outputSettings: videoSettings)
                 vInput.expectsMediaDataInRealTime = true
@@ -87,9 +119,9 @@ final class RecordingCoordinator: NSObject, AVCaptureVideoDataOutputSampleBuffer
         }
     }
 
-    func notifyCameraSwitching() {
+    func setCameraSwitching(_ switching: Bool) {
         queue.async { [weak self] in
-            self?.isSwitchingCamera = true
+            self?.isSwitchingCamera = switching
         }
     }
 
@@ -145,7 +177,10 @@ final class RecordingCoordinator: NSObject, AVCaptureVideoDataOutputSampleBuffer
             guard isVideo else { return }
 
             if lastVideoTimestamp.isValid {
-                let frameDuration = CMTime(value: 1, timescale: 30)
+                let rawDuration = CMSampleBufferGetDuration(sampleBuffer)
+                let frameDuration = (rawDuration.isValid && rawDuration > .zero)
+                    ? rawDuration
+                    : CMTime(value: 1, timescale: 60)
                 let gap = CMTimeSubtract(CMTimeSubtract(originalPTS, lastVideoTimestamp), frameDuration)
                 if gap > .zero {
                     totalTimeOffset = CMTimeAdd(totalTimeOffset, gap)
@@ -223,14 +258,17 @@ final class CameraManager: NSObject, ObservableObject {
     private let videoDataOutput = AVCaptureVideoDataOutput()
     private let audioDataOutput = AVCaptureAudioDataOutput()
 
-    // Kamera ve Ayna Ayarları
+    // Kamera, Çözünürlük, FPS ve Ayna Ayarları
     @Published var currentPosition: AVCaptureDevice.Position = .back
     @Published var isFrontMirrorEnabled: Bool = true
     @Published var flashMode: AVCaptureDevice.FlashMode = .off
     @Published var captureMode: CaptureMode = .photo
     @Published var isRecordingVideo = false
+    @Published var selectedResolution: VideoResolution = .uhd4K
+    @Published var selectedFrameRate: VideoFrameRate = .fps60
     @Published var connectionRevision: Int = 0
     @Published var permissionError: String?
+    @Published var statusMessage: String?
 
     // Odak ve Parlaklık (EV)
     @Published var focusScreenPoint: CGPoint?
@@ -249,6 +287,7 @@ final class CameraManager: NSObject, ObservableObject {
 
     private var countdownTimer: Timer?
     private var hideReticleWorkItem: DispatchWorkItem?
+    private var hideStatusWorkItem: DispatchWorkItem?
 
     override init() {
         super.init()
@@ -281,19 +320,31 @@ final class CameraManager: NSObject, ObservableObject {
     private func setupSession() {
         let position = currentPosition
         let mirrorEnabled = isFrontMirrorEnabled
+        let desiredResolution = selectedResolution
+        let desiredFPS = selectedFrameRate
+        let recordingActive = isRecordingVideo
 
         sessionQueue.async { [weak self] in
             guard let self else { return }
-            self.session.beginConfiguration()
-            self.session.sessionPreset = .high
 
-            // 1. Video Girişi
-            if let currentVideo = self.videoDeviceInput {
-                self.session.removeInput(currentVideo)
+            guard let device = self.bestDevice(for: position) else { return }
+
+            // Kayıt aktifse ve yeni lens mevcut kayıt çözünürlüğünü desteklemiyorsa geçişi durdur
+            if recordingActive && !self.supportsResolution(desiredResolution, on: device) {
+                Task { @MainActor in
+                    self.showTemporaryStatus("Bu lens \(desiredResolution.rawValue) desteklemediği için kayıt sırasında geçiş yapılamadı.")
+                }
+                return
             }
 
-            guard let device = self.bestDevice(for: position),
-                  let input = try? AVCaptureDeviceInput(device: device),
+            self.session.beginConfiguration()
+
+            if let currentVideo = self.videoDeviceInput {
+                self.session.removeInput(currentVideo)
+                self.recordingCoordinator.setCameraSwitching(true)
+            }
+
+            guard let input = try? AVCaptureDeviceInput(device: device),
                   self.session.canAddInput(input) else {
                 self.session.commitConfiguration()
                 return
@@ -302,7 +353,7 @@ final class CameraManager: NSObject, ObservableObject {
             self.session.addInput(input)
             self.videoDeviceInput = input
 
-            // 2. Ses Girişi (Kamera değişimlerinde sabit kalır)
+            // Ses Girişi (Kamera değişimlerinde sabit kalır)
             if self.audioDeviceInput == nil,
                let audioDevice = AVCaptureDevice.default(for: .audio),
                let audioInput = try? AVCaptureDeviceInput(device: audioDevice),
@@ -311,7 +362,7 @@ final class CameraManager: NSObject, ObservableObject {
                 self.audioDeviceInput = audioInput
             }
 
-            // 3. Çıktılar
+            // Çıktılar
             if self.session.outputs.isEmpty {
                 if self.session.canAddOutput(self.photoOutput) {
                     self.session.addOutput(self.photoOutput)
@@ -336,15 +387,31 @@ final class CameraManager: NSObject, ObservableObject {
                 }
             }
 
-            // 4. Donanım Aynalama ve Dikey Yönlendirme
+            // Önce en yakın oturum profilini seç, ardından kesin formatı kilitle
+            if desiredResolution == .uhd4K,
+               self.supportsResolution(.uhd4K, on: device),
+               self.session.canSetSessionPreset(.hd4K3840x2160) {
+                self.session.sessionPreset = .hd4K3840x2160
+            } else if self.session.canSetSessionPreset(.hd1920x1080) {
+                self.session.sessionPreset = .hd1920x1080
+            } else {
+                self.session.sessionPreset = .high
+            }
+
             self.applyHardwareMirroring(position: position, mirrorEnabled: mirrorEnabled)
 
             self.session.commitConfiguration()
+
+            // Kesin Çözünürlük ve FPS Kilidi (commitConfiguration sonrası)
+            let applied = self.applyFormat(resolution: desiredResolution, fps: desiredFPS, to: device)
 
             let minBias = device.minExposureTargetBias
             let maxBias = device.maxExposureTargetBias
 
             Task { @MainActor in
+                self.currentPosition = position
+                self.selectedResolution = applied.resolution
+                self.selectedFrameRate = applied.fps
                 self.minExposureBias = minBias
                 self.maxExposureBias = maxBias
                 self.exposureBias = 0.0
@@ -355,6 +422,114 @@ final class CameraManager: NSObject, ObservableObject {
                 self.session.startRunning()
             }
         }
+    }
+
+    // MARK: - Çözünürlük ve FPS Yönetimi
+
+    func toggleResolution() {
+        guard !isRecordingVideo else { return }
+        let next: VideoResolution = (selectedResolution == .uhd4K) ? .hd : .uhd4K
+        selectedResolution = next
+        reconfigureCurrentDeviceFormat()
+    }
+
+    func toggleFrameRate() {
+        guard !isRecordingVideo else { return }
+        let next: VideoFrameRate = (selectedFrameRate == .fps60) ? .fps30 : .fps60
+        selectedFrameRate = next
+        reconfigureCurrentDeviceFormat()
+    }
+
+    private func reconfigureCurrentDeviceFormat() {
+        let desiredResolution = selectedResolution
+        let desiredFPS = selectedFrameRate
+
+        sessionQueue.async { [weak self] in
+            guard let self, let device = self.videoDeviceInput?.device else { return }
+
+            self.session.beginConfiguration()
+            if desiredResolution == .uhd4K,
+               self.supportsResolution(.uhd4K, on: device),
+               self.session.canSetSessionPreset(.hd4K3840x2160) {
+                self.session.sessionPreset = .hd4K3840x2160
+            } else if self.session.canSetSessionPreset(.hd1920x1080) {
+                self.session.sessionPreset = .hd1920x1080
+            }
+            self.session.commitConfiguration()
+
+            let applied = self.applyFormat(resolution: desiredResolution, fps: desiredFPS, to: device)
+
+            Task { @MainActor in
+                if applied.resolution != desiredResolution || applied.fps != desiredFPS {
+                    self.showTemporaryStatus("Aktif lens en fazla \(applied.resolution.rawValue) \(applied.fps.rawValue) FPS destekliyor.")
+                }
+                self.selectedResolution = applied.resolution
+                self.selectedFrameRate = applied.fps
+            }
+        }
+    }
+
+    private func supportsResolution(_ resolution: VideoResolution, on device: AVCaptureDevice) -> Bool {
+        let target = resolution.sensorDimensions
+        return device.formats.contains { format in
+            let dims = CMVideoFormatDescriptionGetDimensions(format.formatDescription)
+            return dims.width == target.width && dims.height == target.height
+        }
+    }
+
+    private func findFormat(resolution: VideoResolution, fps: VideoFrameRate, on device: AVCaptureDevice) -> AVCaptureDevice.Format? {
+        let target = resolution.sensorDimensions
+        let targetFPS = Double(fps.rawValue)
+
+        return device.formats.first { format in
+            let dims = CMVideoFormatDescriptionGetDimensions(format.formatDescription)
+            let matchesSize = (dims.width == target.width && dims.height == target.height)
+            let matchesFPS = format.videoSupportedFrameRateRanges.contains { $0.maxFrameRate >= targetFPS }
+            return matchesSize && matchesFPS
+        }
+    }
+
+    private func applyFormat(
+        resolution: VideoResolution,
+        fps: VideoFrameRate,
+        to device: AVCaptureDevice
+    ) -> (resolution: VideoResolution, fps: VideoFrameRate) {
+        // 1. İstenen çözünürlük + FPS
+        // 2. İstenen çözünürlük + 30 FPS
+        // 3. HD + istenen FPS
+        // 4. HD + 30 FPS
+        let candidates: [(VideoResolution, VideoFrameRate)] = [
+            (resolution, fps),
+            (resolution, .fps30),
+            (.hd, fps),
+            (.hd, .fps30)
+        ]
+
+        var chosenFormat: AVCaptureDevice.Format?
+        var chosenSpec: (resolution: VideoResolution, fps: VideoFrameRate) = (.hd, .fps30)
+
+        for candidate in candidates {
+            if let match = findFormat(resolution: candidate.0, fps: candidate.1, on: device) {
+                chosenFormat = match
+                chosenSpec = candidate
+                break
+            }
+        }
+
+        do {
+            try device.lockForConfiguration()
+            if let format = chosenFormat {
+                device.activeFormat = format
+                let duration = CMTime(value: 1, timescale: CMTimeScale(chosenSpec.fps.rawValue))
+                device.activeVideoMinFrameDuration = duration
+                device.activeVideoMaxFrameDuration = duration
+            }
+            device.unlockForConfiguration()
+        } catch {
+            print("Format kilitleme hatası: \(error.localizedDescription)")
+        }
+
+        return chosenSpec
     }
 
     private func bestDevice(for position: AVCaptureDevice.Position) -> AVCaptureDevice? {
@@ -398,8 +573,6 @@ final class CameraManager: NSObject, ObservableObject {
 
     func switchCamera() {
         cancelCountdown()
-        recordingCoordinator.notifyCameraSwitching()
-
         currentPosition = (currentPosition == .back) ? .front : .back
         isManualFocusEnabled = false
         showFocusReticle = false
@@ -538,6 +711,20 @@ final class CameraManager: NSObject, ObservableObject {
         DispatchQueue.main.asyncAfter(deadline: .now() + 3.0, execute: item)
     }
 
+    private func showTemporaryStatus(_ message: String) {
+        hideStatusWorkItem?.cancel()
+        withAnimation(.easeInOut(duration: 0.2)) {
+            statusMessage = message
+        }
+        let item = DispatchWorkItem { [weak self] in
+            withAnimation(.easeOut(duration: 0.25)) {
+                self?.statusMessage = nil
+            }
+        }
+        hideStatusWorkItem = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3.0, execute: item)
+    }
+
     // MARK: - Deklanşör, Sayaç ve Video Kayıt
 
     func triggerPrimaryAction() {
@@ -593,7 +780,7 @@ final class CameraManager: NSObject, ObservableObject {
         } else {
             isRecordingVideo = true
             UIImpactFeedbackGenerator(style: .heavy).impactOccurred()
-            recordingCoordinator.startRecording()
+            recordingCoordinator.startRecording(resolution: selectedResolution)
         }
     }
 
