@@ -1,0 +1,24 @@
+name: CameraSwitch
+
+options:
+  bundleIdPrefix: com.alperozev
+  deploymentTarget:
+    iOS: "15.0"
+
+targets:
+  CameraSwitch:
+    type: application
+    platform: iOS
+    sources:
+      - path: Sources/CameraSwitch
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.alperozev.cameraswitch
+        PRODUCT_NAME: CameraSwitch
+        SWIFT_VERSION: "5.0"
+        TARGETED_DEVICE_FAMILY: "1"
+        GENERATE_INFOPLIST_FILE: YES
+        INFOPLIST_KEY_UILaunchScreen_Generation: YES
+        INFOPLIST_KEY_NSCameraUsageDescription: "Video kaydi icin kamera erisimi gerekiyor."
+        INFOPLIST_KEY_NSMicrophoneUsageDescription: "Video kaydi icin mikrofon erisimi gerekiyor."
+        INFOPLIST_KEY_NSPhotoLibraryAddUsageDescription: "Kaydedilen videolari Fotograflar uygulamasina eklemek icin gerekiyor."

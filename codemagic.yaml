@@ -1,0 +1,38 @@
+
+workflows:
+  cameraswitch-ios:
+    name: CameraSwitch iOS Build
+    instance_type: mac_mini_m2
+    max_build_duration: 60
+
+    environment:
+      xcode: latest
+
+    scripts:
+      - name: Check Xcode
+        script: xcodebuild -version
+
+      - name: Install XcodeGen
+        script: brew install xcodegen
+
+      - name: Generate Xcode project
+        script: xcodegen generate
+
+      - name: Build iOS application
+        script: |
+          mkdir -p /tmp/xcodebuild_logs
+          set -o pipefail
+          xcodebuild \
+            -project CameraSwitch.xcodeproj \
+            -scheme CameraSwitch \
+            -sdk iphoneos \
+            -configuration Debug \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath build/DerivedData \
+            CODE_SIGNING_ALLOWED=NO \
+            build 2>&1 | tee /tmp/xcodebuild_logs/CameraSwitch.log
+
+    artifacts:
+      - build/DerivedData/Build/Products/Debug-iphoneos/*.app
+      - build/DerivedData/Build/Products/Debug-iphoneos/*.dSYM
+      - /tmp/xcodebuild_logs/*.log
