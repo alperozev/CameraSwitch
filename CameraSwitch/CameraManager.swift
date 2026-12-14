@@ -553,6 +553,7 @@ final class CameraManager: NSObject, ObservableObject {
                 videoConnection.videoRotationAngle = 90
             }
             if videoConnection.isVideoMirroringSupported {
+                videoConnection.automaticallyAdjustsVideoMirroring = false
                 videoConnection.isVideoMirrored = shouldMirror
             }
         }
@@ -562,6 +563,7 @@ final class CameraManager: NSObject, ObservableObject {
                 photoConnection.videoRotationAngle = 90
             }
             if photoConnection.isVideoMirroringSupported {
+                photoConnection.automaticallyAdjustsVideoMirroring = false
                 photoConnection.isVideoMirrored = shouldMirror
             }
         }
