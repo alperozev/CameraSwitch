@@ -1,4 +1,5 @@
 import AVFoundation
+import CoreMedia
 import Photos
 import SwiftUI
 import UIKit
@@ -59,6 +60,12 @@ enum VideoFrameRate: Int, CaseIterable, Identifiable {
 // MARK: - Ses-Görüntü Senkronizasyonlu Video Kayıt Yöneticisi
 
 final class RecordingCoordinator: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, AVCaptureAudioDataOutputSampleBufferDelegate {
+    private enum SwitchState {
+        case normal
+        case switching
+        case waitingForNewCameraFrame
+    }
+
     private let queue = DispatchQueue(label: "com.cameraswitch.recordingQueue")
 
     private var assetWriter: AVAssetWriter?
@@ -66,19 +73,26 @@ final class RecordingCoordinator: NSObject, AVCaptureVideoDataOutputSampleBuffer
     private var audioWriterInput: AVAssetWriterInput?
 
     private var isRecording = false
+    private var switchState: SwitchState = .normal
+    private var sharedTimeOffset: CMTime = .zero
+    private var minimumAudioResumePTS: CMTime = .invalid
+
     private var sessionStartTime: CMTime = .invalid
     private var lastAppendedVideoPTS: CMTime = .invalid
+    private var lastAppendedVideoDuration: CMTime = CMTime(value: 1, timescale: 60)
     private var lastAppendedAudioPTS: CMTime = .invalid
+    private var lastAppendedAudioDuration: CMTime = CMTime(value: 1024, timescale: 48000)
     private var currentRecordingURL: URL?
 
     var sampleBufferQueue: DispatchQueue { queue }
 
-    func startRecording(resolution: VideoResolution) {
+    func startRecording(resolution: VideoResolution, fps: VideoFrameRate) {
         let tempURL = FileManager.default.temporaryDirectory
             .appendingPathComponent(UUID().uuidString)
             .appendingPathExtension("mov")
 
         let size = resolution.portraitOutputSize
+        let defaultFrameDuration = CMTime(value: 1, timescale: CMTimeScale(fps.rawValue))
 
         queue.async { [weak self] in
             guard let self else { return }
@@ -88,7 +102,10 @@ final class RecordingCoordinator: NSObject, AVCaptureVideoDataOutputSampleBuffer
                 let videoSettings: [String: Any] = [
                     AVVideoCodecKey: AVVideoCodecType.hevc,
                     AVVideoWidthKey: size.width,
-                    AVVideoHeightKey: size.height
+                    AVVideoHeightKey: size.height,
+                    AVVideoCompressionPropertiesKey: [
+                        AVVideoAllowFrameReorderingKey: false
+                    ]
                 ]
                 let vInput = AVAssetWriterInput(mediaType: .video, outputSettings: videoSettings)
                 vInput.expectsMediaDataInRealTime = true
@@ -96,7 +113,7 @@ final class RecordingCoordinator: NSObject, AVCaptureVideoDataOutputSampleBuffer
                 let audioSettings: [String: Any] = [
                     AVFormatIDKey: kAudioFormatMPEG4AAC,
                     AVNumberOfChannelsKey: 1,
-                    AVSampleRateKey: 44100.0,
+                    AVSampleRateKey: 48000.0,
                     AVEncoderBitRateKey: 128000
                 ]
                 let aInput = AVAssetWriterInput(mediaType: .audio, outputSettings: audioSettings)
@@ -109,9 +126,15 @@ final class RecordingCoordinator: NSObject, AVCaptureVideoDataOutputSampleBuffer
                 self.videoWriterInput = vInput
                 self.audioWriterInput = aInput
                 self.currentRecordingURL = tempURL
+
+                self.switchState = .normal
+                self.sharedTimeOffset = .zero
+                self.minimumAudioResumePTS = .invalid
                 self.sessionStartTime = .invalid
                 self.lastAppendedVideoPTS = .invalid
+                self.lastAppendedVideoDuration = defaultFrameDuration
                 self.lastAppendedAudioPTS = .invalid
+                self.lastAppendedAudioDuration = CMTime(value: 1024, timescale: 48000)
                 self.isRecording = true
             } catch {
                 print("Video kaydedici başlatılamadı: \(error.localizedDescription)")
@@ -119,8 +142,18 @@ final class RecordingCoordinator: NSObject, AVCaptureVideoDataOutputSampleBuffer
         }
     }
 
-    func setCameraSwitching(_ switching: Bool) {
-        // Donanım ana saati (masterClock) korunduğu için ek zaman kaydırması gerekmez
+    func beginCameraSwitch() {
+        queue.sync {
+            guard isRecording else { return }
+            switchState = .switching
+        }
+    }
+
+    func didFinishCameraSwitch() {
+        queue.sync {
+            guard isRecording else { return }
+            switchState = .waitingForNewCameraFrame
+        }
     }
 
     func stopRecording(completion: @escaping @MainActor () -> Void) {
@@ -130,6 +163,7 @@ final class RecordingCoordinator: NSObject, AVCaptureVideoDataOutputSampleBuffer
                 return
             }
             self.isRecording = false
+            self.switchState = .normal
 
             self.videoWriterInput?.markAsFinished()
             self.audioWriterInput?.markAsFinished()
@@ -159,6 +193,66 @@ final class RecordingCoordinator: NSObject, AVCaptureVideoDataOutputSampleBuffer
         }
     }
 
+    private func shiftSampleBuffer(_ sampleBuffer: CMSampleBuffer, by offset: CMTime) -> CMSampleBuffer? {
+        if CMTimeCompare(offset, .zero) == 0 {
+            return sampleBuffer
+        }
+
+        var timingCount: CMItemCount = 0
+        guard CMSampleBufferGetSampleTimingInfoArray(
+            sampleBuffer,
+            entryCount: 0,
+            arrayToFill: nil,
+            entriesNeededOut: &timingCount
+        ) == noErr, timingCount > 0 else {
+            return nil
+        }
+
+        var timingInfo = Array(
+            repeating: CMSampleTimingInfo(
+                duration: .invalid,
+                presentationTimeStamp: .invalid,
+                decodeTimeStamp: .invalid
+            ),
+            count: timingCount
+        )
+
+        guard CMSampleBufferGetSampleTimingInfoArray(
+            sampleBuffer,
+            entryCount: timingCount,
+            arrayToFill: &timingInfo,
+            entriesNeededOut: &timingCount
+        ) == noErr else {
+            return nil
+        }
+
+        for i in 0..<timingCount {
+            if timingInfo[i].presentationTimeStamp.isValid {
+                timingInfo[i].presentationTimeStamp = CMTimeSubtract(
+                    timingInfo[i].presentationTimeStamp,
+                    offset
+                )
+            }
+            if timingInfo[i].decodeTimeStamp.isValid {
+                timingInfo[i].decodeTimeStamp = CMTimeSubtract(
+                    timingInfo[i].decodeTimeStamp,
+                    offset
+                )
+            }
+        }
+
+        var shiftedBuffer: CMSampleBuffer?
+        let status = CMSampleBufferCreateCopyWithNewTiming(
+            allocator: kCFAllocatorDefault,
+            sampleBuffer: sampleBuffer,
+            sampleTimingEntryCount: timingCount,
+            sampleTimingArray: &timingInfo,
+            sampleBufferOut: &shiftedBuffer
+        )
+
+        return (status == noErr) ? shiftedBuffer : nil
+    }
+
     func captureOutput(
         _ output: AVCaptureOutput,
         didOutput sampleBuffer: CMSampleBuffer,
@@ -169,8 +263,29 @@ final class RecordingCoordinator: NSObject, AVCaptureVideoDataOutputSampleBuffer
               CMSampleBufferDataIsReady(sampleBuffer) else { return }
 
         let isVideo = (output is AVCaptureVideoDataOutput)
-        let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
-        guard pts.isValid else { return }
+        let rawPTS = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
+        guard rawPTS.isValid else { return }
+
+        switch switchState {
+        case .switching:
+            return
+        case .waitingForNewCameraFrame:
+            guard isVideo else { return }
+            if sessionStartTime.isValid, lastAppendedVideoPTS.isValid {
+                let videoResumeTarget = CMTimeAdd(lastAppendedVideoPTS, lastAppendedVideoDuration)
+                let audioResumeTarget = lastAppendedAudioPTS.isValid
+                    ? CMTimeAdd(lastAppendedAudioPTS, lastAppendedAudioDuration)
+                    : videoResumeTarget
+                let targetPTS = CMTimeMaximum(videoResumeTarget, audioResumeTarget)
+                sharedTimeOffset = CMTimeSubtract(rawPTS, targetPTS)
+                minimumAudioResumePTS = targetPTS
+            }
+            switchState = .normal
+        case .normal:
+            break
+        }
+
+        let pts = CMTimeSubtract(rawPTS, sharedTimeOffset)
 
         if writer.status == .unknown {
             guard isVideo else { return }
@@ -189,24 +304,42 @@ final class RecordingCoordinator: NSObject, AVCaptureVideoDataOutputSampleBuffer
             if lastAppendedVideoPTS.isValid && CMTimeCompare(pts, lastAppendedVideoPTS) <= 0 {
                 return
             }
-            if let vInput = videoWriterInput, vInput.isReadyForMoreMediaData {
-                if vInput.append(sampleBuffer) {
-                    lastAppendedVideoPTS = pts
+            guard let adjustedBuffer = shiftSampleBuffer(sampleBuffer, by: sharedTimeOffset),
+                  let vInput = videoWriterInput,
+                  vInput.isReadyForMoreMediaData else {
+                return
+            }
+            if vInput.append(adjustedBuffer) {
+                lastAppendedVideoPTS = pts
+                let dur = CMSampleBufferGetDuration(sampleBuffer)
+                if dur.isValid && dur.value > 0 {
+                    lastAppendedVideoDuration = dur
                 }
             }
         } else {
             guard lastAppendedVideoPTS.isValid else { return }
+            if minimumAudioResumePTS.isValid && CMTimeCompare(pts, minimumAudioResumePTS) < 0 {
+                return
+            }
             if lastAppendedAudioPTS.isValid && CMTimeCompare(pts, lastAppendedAudioPTS) <= 0 {
                 return
             }
-            if let aInput = audioWriterInput, aInput.isReadyForMoreMediaData {
-                if aInput.append(sampleBuffer) {
-                    lastAppendedAudioPTS = pts
+            guard let adjustedBuffer = shiftSampleBuffer(sampleBuffer, by: sharedTimeOffset),
+                  let aInput = audioWriterInput,
+                  aInput.isReadyForMoreMediaData else {
+                return
+            }
+            if aInput.append(adjustedBuffer) {
+                lastAppendedAudioPTS = pts
+                let dur = CMSampleBufferGetDuration(sampleBuffer)
+                if dur.isValid && dur.value > 0 {
+                    lastAppendedAudioDuration = dur
                 }
             }
         }
     }
 }
+
 // MARK: - Ana Kamera Yöneticisi
 
 @MainActor
@@ -259,17 +392,32 @@ final class CameraManager: NSObject, ObservableObject {
 
     // MARK: - İzinler ve Oturum Kurulumu
 
+    private func configureAudioSession() {
+        let audioSession = AVAudioSession.sharedInstance()
+        do {
+            try audioSession.setCategory(
+                .playAndRecord,
+                mode: .videoRecording,
+                options: [.defaultToSpeaker, .mixWithOthers]
+            )
+            try audioSession.setPreferredSampleRate(48000.0)
+            try audioSession.setActive(true)
+        } catch {
+            print("AVAudioSession yapılandırma hatası: \(error.localizedDescription)")
+        }
+    }
+
     func checkPermissionsAndConfigure() {
         switch AVCaptureDevice.authorizationStatus(for: .video) {
         case .authorized:
             AVCaptureDevice.requestAccess(for: .audio) { _ in }
-            setupSession()
+            setupSession(isCameraSwitch: false)
         case .notDetermined:
             AVCaptureDevice.requestAccess(for: .video) { [weak self] granted in
                 AVCaptureDevice.requestAccess(for: .audio) { _ in }
                 Task { @MainActor in
                     if granted {
-                        self?.setupSession()
+                        self?.setupSession(isCameraSwitch: false)
                     } else {
                         self?.permissionError = "Kamera erişim izni reddedildi."
                     }
@@ -280,7 +428,7 @@ final class CameraManager: NSObject, ObservableObject {
         }
     }
 
-    private func setupSession() {
+    private func setupSession(isCameraSwitch: Bool) {
         let position = currentPosition
         let mirrorEnabled = isFrontMirrorEnabled
         let desiredResolution = selectedResolution
@@ -290,26 +438,41 @@ final class CameraManager: NSObject, ObservableObject {
         sessionQueue.async { [weak self] in
             guard let self else { return }
 
-            guard let device = self.bestDevice(for: position) else { return }
+            guard let device = self.bestDevice(for: position) else {
+                if isCameraSwitch {
+                    self.recordingCoordinator.didFinishCameraSwitch()
+                }
+                return
+            }
 
             // Kayıt aktifse ve yeni lens mevcut kayıt çözünürlüğünü desteklemiyorsa geçişi durdur
             if recordingActive && !self.supportsResolution(desiredResolution, on: device) {
+                if isCameraSwitch {
+                    self.recordingCoordinator.didFinishCameraSwitch()
+                }
                 Task { @MainActor in
                     self.showTemporaryStatus("Bu lens \(desiredResolution.rawValue) desteklemediği için kayıt sırasında geçiş yapılamadı.")
                 }
                 return
             }
 
+            if !self.session.isRunning {
+                self.configureAudioSession()
+                self.session.automaticallyConfiguresApplicationAudioSession = false
+            }
+
             self.session.beginConfiguration()
 
             if let currentVideo = self.videoDeviceInput {
                 self.session.removeInput(currentVideo)
-                self.recordingCoordinator.setCameraSwitching(true)
             }
 
             guard let input = try? AVCaptureDeviceInput(device: device),
                   self.session.canAddInput(input) else {
                 self.session.commitConfiguration()
+                if isCameraSwitch {
+                    self.recordingCoordinator.didFinishCameraSwitch()
+                }
                 return
             }
 
@@ -349,7 +512,8 @@ final class CameraManager: NSObject, ObservableObject {
                     self.session.addOutput(self.audioDataOutput)
                 }
             }
-            // Önce en yakın oturum profilini seç (kayıt sırasında ses hattını kesmemek için preset'i sabit tut)
+
+            // Kayıt sırasında ses hattını kesmemek için oturum profilini sabit tut
             if !recordingActive {
                 if desiredResolution == .uhd4K,
                    self.supportsResolution(.uhd4K, on: device),
@@ -362,12 +526,14 @@ final class CameraManager: NSObject, ObservableObject {
                 }
             }
 
+            let applied = self.applyFormat(resolution: desiredResolution, fps: desiredFPS, to: device)
             self.applyHardwareMirroring(position: position, mirrorEnabled: mirrorEnabled)
 
             self.session.commitConfiguration()
 
-            // Kesin Çözünürlük ve FPS Kilidi (commitConfiguration sonrası)
-            let applied = self.applyFormat(resolution: desiredResolution, fps: desiredFPS, to: device)
+            if isCameraSwitch {
+                self.recordingCoordinator.didFinishCameraSwitch()
+            }
 
             let minBias = device.minExposureTargetBias
             let maxBias = device.maxExposureTargetBias
@@ -419,9 +585,8 @@ final class CameraManager: NSObject, ObservableObject {
             } else if self.session.canSetSessionPreset(.hd1920x1080) {
                 self.session.sessionPreset = .hd1920x1080
             }
-            self.session.commitConfiguration()
-
             let applied = self.applyFormat(resolution: desiredResolution, fps: desiredFPS, to: device)
+            self.session.commitConfiguration()
 
             Task { @MainActor in
                 if applied.resolution != desiredResolution || applied.fps != desiredFPS {
@@ -458,10 +623,6 @@ final class CameraManager: NSObject, ObservableObject {
         fps: VideoFrameRate,
         to device: AVCaptureDevice
     ) -> (resolution: VideoResolution, fps: VideoFrameRate) {
-        // 1. İstenen çözünürlük + FPS
-        // 2. İstenen çözünürlük + 30 FPS
-        // 3. HD + istenen FPS
-        // 4. HD + 30 FPS
         let candidates: [(VideoResolution, VideoFrameRate)] = [
             (resolution, fps),
             (resolution, .fps30),
@@ -495,6 +656,7 @@ final class CameraManager: NSObject, ObservableObject {
 
         return chosenSpec
     }
+
     private func bestDevice(for position: AVCaptureDevice.Position) -> AVCaptureDevice? {
         if let device = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: position) {
             return device
@@ -534,10 +696,13 @@ final class CameraManager: NSObject, ObservableObject {
 
     func switchCamera() {
         cancelCountdown()
+        if isRecordingVideo {
+            recordingCoordinator.beginCameraSwitch()
+        }
         currentPosition = (currentPosition == .back) ? .front : .back
         isManualFocusEnabled = false
         showFocusReticle = false
-        setupSession()
+        setupSession(isCameraSwitch: true)
     }
 
     func toggleFrontMirror(_ enabled: Bool) {
@@ -741,7 +906,7 @@ final class CameraManager: NSObject, ObservableObject {
         } else {
             isRecordingVideo = true
             UIImpactFeedbackGenerator(style: .heavy).impactOccurred()
-            recordingCoordinator.startRecording(resolution: selectedResolution)
+            recordingCoordinator.startRecording(resolution: selectedResolution, fps: selectedFrameRate)
         }
     }
 
