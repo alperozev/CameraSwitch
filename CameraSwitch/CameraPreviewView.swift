@@ -38,7 +38,6 @@ struct CameraPreviewView: UIViewRepresentable {
 
         // Ön kamera ayna efektini uygula
         if connection.isVideoMirroringSupported {
-            connection.automaticallyAdjustsVideoMirrored = false
             connection.isVideoMirrored = (position == .front) && isFrontMirrorEnabled
         }
     }
