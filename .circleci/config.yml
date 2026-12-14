@@ -1,0 +1,21 @@
+version: 2.1
+jobs:
+  build:
+    macos:
+      xcode: "16.2.0"
+    steps:
+      - checkout
+      - run:
+          name: XcodeGen ve Derleme
+          command: |
+            brew install xcodegen
+            xcodegen generate
+            xcodebuild -project CameraSwitch.xcodeproj -scheme CameraSwitch -configuration Release -sdk iphoneos -derivedDataPath build CODE_SIGN_IDENTITY="" CODE_SIGNING_REQUIRED=NO CODE_SIGNING_ALLOWED=NO
+            cd build/Build/Products/Release-iphoneos
+            zip -r ../../../../CameraSwitch.app.zip CameraSwitch.app
+      - store_artifacts:
+          path: CameraSwitch.app.zip
+workflows:
+  build-ios:
+    jobs:
+      - build
