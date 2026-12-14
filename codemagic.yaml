@@ -1,38 +1,30 @@
-
 workflows:
-  cameraswitch-ios:
+  ios-cameraswitch-build:
     name: CameraSwitch iOS Build
-    instance_type: mac_mini_m2
-    max_build_duration: 60
-
+    max_build_duration: 30
     environment:
       xcode: latest
-
     scripts:
-      - name: Check Xcode
-        script: xcodebuild -version
-
-      - name: Install XcodeGen
-        script: brew install xcodegen
-
-      - name: Generate Xcode project
-        script: xcodegen generate
-
-      - name: Build iOS application
+      - name: XcodeGen Kur ve Proje Dosyası Oluştur
         script: |
-          mkdir -p /tmp/xcodebuild_logs
-          set -o pipefail
+          brew list xcodegen || brew install xcodegen
+          xcodegen generate
+      - name: Uygulamayı Derle
+        script: |
           xcodebuild \
             -project CameraSwitch.xcodeproj \
             -scheme CameraSwitch \
+            -configuration Release \
             -sdk iphoneos \
-            -configuration Debug \
-            -destination 'generic/platform=iOS' \
-            -derivedDataPath build/DerivedData \
+            -derivedDataPath build \
+            CODE_SIGN_IDENTITY="" \
+            CODE_SIGNING_REQUIRED=NO \
             CODE_SIGNING_ALLOWED=NO \
-            build 2>&1 | tee /tmp/xcodebuild_logs/CameraSwitch.log
-
+            clean build
+      - name: Çıktıyı Paketle
+        script: |
+          mkdir -p "$CM_BUILD_DIR/output"
+          cd build/Build/Products/Release-iphoneos
+          zip -r "$CM_BUILD_DIR/output/CameraSwitch.app.zip" CameraSwitch.app
     artifacts:
-      - build/DerivedData/Build/Products/Debug-iphoneos/*.app
-      - build/DerivedData/Build/Products/Debug-iphoneos/*.dSYM
-      - /tmp/xcodebuild_logs/*.log
+      - output/CameraSwitch.app.zip

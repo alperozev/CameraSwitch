@@ -3,14 +3,14 @@ name: CameraSwitch
 options:
   bundleIdPrefix: com.alperozev
   deploymentTarget:
-    iOS: "15.0"
+    iOS: "17.0"
 
 targets:
   CameraSwitch:
     type: application
     platform: iOS
     sources:
-      - path: Sources/CameraSwitch
+      - path: CameraSwitch
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.alperozev.cameraswitch
@@ -19,6 +19,7 @@ targets:
         TARGETED_DEVICE_FAMILY: "1"
         GENERATE_INFOPLIST_FILE: YES
         INFOPLIST_KEY_UILaunchScreen_Generation: YES
-        INFOPLIST_KEY_NSCameraUsageDescription: "Video kaydi icin kamera erisimi gerekiyor."
-        INFOPLIST_KEY_NSMicrophoneUsageDescription: "Video kaydi icin mikrofon erisimi gerekiyor."
-        INFOPLIST_KEY_NSPhotoLibraryAddUsageDescription: "Kaydedilen videolari Fotograflar uygulamasina eklemek icin gerekiyor."
+        INFOPLIST_KEY_UISupportedInterfaceOrientations_iPhone: UIInterfaceOrientationPortrait
+        INFOPLIST_KEY_NSCameraUsageDescription: "Fotoğraf ve video kaydı için kamera erişimi gerekiyor."
+        INFOPLIST_KEY_NSMicrophoneUsageDescription: "Video kaydı sırasında ses kaydı için mikrofon erişimi gerekiyor."
+        INFOPLIST_KEY_NSPhotoLibraryAddUsageDescription: "Çekilen fotoğraf ve videoları Fotoğraflar uygulamasına eklemek için gerekiyor."

@@ -4,7 +4,7 @@ import SwiftUI
 struct CameraSwitchApp: App {
     var body: some Scene {
         WindowGroup {
-            CameraView()
+            ContentView()
         }
     }
 }
