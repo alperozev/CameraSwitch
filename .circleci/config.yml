@@ -3,6 +3,7 @@ jobs:
   build:
     macos:
       xcode: "16.2.0"
+    resource_class: macos.m2.medium.gen1
     steps:
       - checkout
       - run:
